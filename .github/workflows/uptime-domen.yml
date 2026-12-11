@@ -3,13 +3,19 @@ name: Uptime domen i TLS
 # Zewnętrzny, nieinwazyjny monitoring dostępności HTTP i ważności certyfikatów TLS
 # dla wszystkich produkcyjnych domen (0 MB RAM na serwerze, brak SPOF).
 #
-# Wyzwalacze:
-# - schedule: niezależny zapas co ~15 min (działa nawet gdy serwer przestanie wysyłać puls),
-# - workflow_dispatch: ręczne uruchomienie diagnostyczne.
+# Odporność na fałszywe alarmy (11.12.2026):
+# - Wymuszone IPv4 (-4): domeny nie mają rekordów AAAA, więc eliminujemy timeouty IPv6/EDNS.
+# - Wieloresolverowy fallback DNS (DoH 1.1.1.1 i 8.8.8.8 bezpośrednio po IP): chwilowy timeout
+#   lokalnego resolvera runnera Azure (np. wobec dns1/dns2.microhost.pl) nie wywołuje fałszywej
+#   awarii, jeśli globalny DNS zwraca IP i HTTPS+TLS odpowiadają poprawnie przez --resolve.
+# - Sanity-check sieci runnera: przy awarii łączności samego runnera nie otwieramy alarmu.
+# - Dwuetapowe potwierdzenie (odstęp 90 s): chwilowe restarty kontenerów podczas deployu (Coolify)
+#   lub krótkie zakłócenia sieciowe nie budzą fałszywym alarmem — alarm idzie dopiero po porażce
+#   w obu niezależnych rundach.
 
 on:
   schedule:
-    - cron: "7,22,37,52 * * * *"
+    - cron: "17,47 * * * *"
   workflow_dispatch:
 
 permissions:
@@ -28,12 +34,15 @@ jobs:
       REPO: ${{ github.repository }}
       NTFY_TOPIC: ${{ secrets.NTFY_TOPIC }}
       TLS_WARN_DAYS: "14"
+      CONFIRM_WAIT_SECONDS: "90"
     steps:
       - name: Sprawdź dostępność HTTP i certyfikaty TLS wszystkich domen
         id: probe
         shell: python3 {0}
         run: |
+          from concurrent.futures import ThreadPoolExecutor
           import datetime as dt
+          import ipaddress
           import json
           import os
           import socket
@@ -41,6 +50,7 @@ jobs:
           import subprocess
           import time
           from pathlib import Path
+          from urllib.parse import quote
 
           UA = (
               "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 "
@@ -60,43 +70,133 @@ jobs:
               {"host": "pasjonaci.czemierniki.org", "url": "https://pasjonaci.czemierniki.org/"},
           ]
 
-          tls_warn_days = int(os.environ.get("TLS_WARN_DAYS", "14"))
+          DOH_RESOLVERS = [
+              ("1.1.1.1", "https://1.1.1.1/dns-query?name={host}&type=A"),
+              ("8.8.8.8", "https://8.8.8.8/resolve?name={host}&type=A"),
+          ]
 
-          def check_http(url: str) -> tuple[bool, str, float]:
-              last_err = ""
-              for attempt in range(3):
-                  t0 = time.monotonic()
+          tls_warn_days = int(os.environ.get("TLS_WARN_DAYS", "14"))
+          confirm_wait = int(os.environ.get("CONFIRM_WAIT_SECONDS", "90"))
+
+          def is_valid_ipv4(val: str) -> bool:
+              try:
+                  return isinstance(ipaddress.ip_address(val.strip()), ipaddress.IPv4Address)
+              except ValueError:
+                  return False
+
+          def doh_resolve_a(host: str) -> tuple[str | None, str | None]:
+              """Rozwiązuje rekord A przez DoH bezpośrednio po IP (omija lokalny resolver runnera)."""
+              qhost = quote(host, safe=".-")
+              for name, tpl in DOH_RESOLVERS:
                   proc = subprocess.run(
                       [
-                          "curl", "-sS", "-L", "--max-redirs", "5",
-                          "--connect-timeout", "10", "--max-time", "20",
-                          "-A", UA,
-                          "-o", "/dev/null",
-                          "-w", "%{http_code}|%{ssl_verify_result}",
-                          url,
+                          "curl", "-4", "-sS", "--connect-timeout", "6", "--max-time", "10",
+                          "-H", "Accept: application/dns-json",
+                          tpl.format(host=qhost),
                       ],
                       capture_output=True,
                       text=True,
                   )
-                  elapsed = round(time.monotonic() - t0, 2)
-                  if proc.returncode == 0:
-                      parts = (proc.stdout or "").strip().split("|")
-                      code = int(parts[0]) if parts and parts[0].isdigit() else 0
-                      ssl_ok = len(parts) > 1 and parts[1] == "0"
-                      if 200 <= code < 400 and ssl_ok:
-                          return True, f"HTTP {code}", elapsed
-                      last_err = f"HTTP {code}, ssl_verify={parts[1] if len(parts) > 1 else '?'}"
-                  else:
-                      last_err = (proc.stderr or f"curl exit {proc.returncode}").strip().splitlines()[-1]
-                  if attempt < 2:
-                      time.sleep(5)
-              return False, last_err, elapsed
+                  if proc.returncode != 0 or not proc.stdout:
+                      continue
+                  try:
+                      payload = json.loads(proc.stdout)
+                  except json.JSONDecodeError:
+                      continue
+                  if payload.get("Status") != 0:
+                      continue
+                  for ans in payload.get("Answer") or []:
+                      if ans.get("type") == 1 and is_valid_ipv4(str(ans.get("data", ""))):
+                          return str(ans["data"]).strip(), name
+              return None, None
 
-          def check_tls_days(host: str) -> tuple[int | None, str]:
+          def runner_network_ok() -> bool:
+              for probe_host in ("cloudflare.com", "google.com"):
+                  ip, _ = doh_resolve_a(probe_host)
+                  if ip:
+                      return True
+              return False
+
+          def is_dns_error(returncode: int, stderr: str) -> bool:
+              low = (stderr or "").lower()
+              return returncode == 6 or (
+                  returncode == 28
+                  and ("resolving timed out" in low or "could not resolve" in low)
+              )
+
+          def run_curl(url: str, resolve_host: str | None = None, resolve_ip: str | None = None) -> tuple[bool, str, float, bool]:
+              cmd = [
+                  "curl", "-4", "-sS", "-L", "--max-redirs", "5",
+                  "--connect-timeout", "10", "--max-time", "20",
+                  "-A", UA,
+                  "-o", os.devnull,
+                  "-w", "%{http_code}|%{ssl_verify_result}",
+              ]
+              if resolve_host and resolve_ip:
+                  cmd.extend(["--resolve", f"{resolve_host}:443:{resolve_ip}"])
+                  cmd.extend(["--resolve", f"{resolve_host}:80:{resolve_ip}"])
+              cmd.append(url)
+
+              t0 = time.monotonic()
+              proc = subprocess.run(cmd, capture_output=True, text=True)
+              elapsed = round(time.monotonic() - t0, 2)
+              if proc.returncode == 0:
+                  parts = (proc.stdout or "").strip().split("|")
+                  code = int(parts[0]) if parts and parts[0].isdigit() else 0
+                  ssl_ok = len(parts) > 1 and parts[1] == "0"
+                  if 200 <= code < 400 and ssl_ok:
+                      return True, f"HTTP {code}", elapsed, False
+                  return False, f"HTTP {code}, ssl_verify={parts[1] if len(parts) > 1 else '?'}", elapsed, False
+              err = (proc.stderr or f"curl exit {proc.returncode}").strip().splitlines()[-1]
+              return False, err, elapsed, is_dns_error(proc.returncode, proc.stderr)
+
+          def check_http(host: str, url: str) -> tuple[bool, str, float, str | None]:
+              last_err = ""
+              last_elapsed = 0.0
+              saw_dns_err = False
+              for attempt in range(2):
+                  ok, detail, elapsed, dns_err = run_curl(url)
+                  last_elapsed = elapsed
+                  if ok:
+                      return True, detail, elapsed, None
+                  last_err = detail
+                  saw_dns_err = dns_err
+                  if dns_err:
+                      # Natychmiast zweryfikuj przez niezależne resolvery globalne 1.1.1.1 / 8.8.8.8
+                      ip, resolver_name = doh_resolve_a(host)
+                      if ip:
+                          fb_ok, fb_detail, fb_elapsed, _ = run_curl(url, host, ip)
+                          if fb_ok:
+                              return True, f"{fb_detail} (DNS via {resolver_name})", fb_elapsed, ip
+                          last_err = f"{fb_detail} (via {resolver_name} {ip})"
+                          last_elapsed = fb_elapsed
+                          saw_dns_err = False
+                  if attempt == 0:
+                      time.sleep(4)
+              if saw_dns_err:
+                  ip, resolver_name = doh_resolve_a(host)
+                  if ip:
+                      fb_ok, fb_detail, fb_elapsed, _ = run_curl(url, host, ip)
+                      if fb_ok:
+                          return True, f"{fb_detail} (DNS via {resolver_name})", fb_elapsed, ip
+                      return False, f"{fb_detail} (via {resolver_name} {ip})", fb_elapsed, ip
+                  return False, f"DNS fail (system + 1.1.1.1 + 8.8.8.8): {last_err}", last_elapsed, None
+              return False, last_err, last_elapsed, None
+
+          def check_tls_days(host: str, connect_ip: str | None = None) -> tuple[int | None, str]:
               ctx = ssl.create_default_context()
+              target_ip = connect_ip
               for attempt in range(2):
                   try:
-                      with socket.create_connection((host, 443), timeout=10) as sock:
+                      if not target_ip:
+                          try:
+                              infos = socket.getaddrinfo(host, 443, socket.AF_INET, socket.SOCK_STREAM)
+                              target_ip = infos[0][4][0]
+                          except socket.gaierror:
+                              target_ip, _ = doh_resolve_a(host)
+                              if not target_ip:
+                                  raise
+                      with socket.create_connection((target_ip, 443), timeout=10) as sock:
                           with ctx.wrap_socket(sock, server_hostname=host) as ssock:
                               cert = ssock.getpeercert()
                       not_after = cert.get("notAfter", "")
@@ -105,21 +205,18 @@ jobs:
                       return days, exp.strftime("%Y-%m-%d")
                   except Exception as exc:
                       if attempt == 0:
+                          target_ip, _ = doh_resolve_a(host)
                           time.sleep(3)
                       else:
                           return None, f"TLS error: {exc}"
               return None, "TLS unknown"
 
-          results = []
-          http_failures = []
-          tls_warnings = []
-
-          for item in TARGETS:
+          def probe_one(item: dict) -> dict:
               host = item["host"]
               url = item["url"]
-              ok, detail, elapsed = check_http(url)
-              days, exp_str = check_tls_days(host)
-              row = {
+              ok, detail, elapsed, resolved_ip = check_http(host, url)
+              days, exp_str = check_tls_days(host, connect_ip=resolved_ip)
+              return {
                   "host": host,
                   "url": url,
                   "ok": ok,
@@ -127,18 +224,58 @@ jobs:
                   "elapsed_s": elapsed,
                   "tls_days": days,
                   "tls_exp": exp_str,
+                  "transient_recovered": False,
               }
-              results.append(row)
-              status_tag = "OK" if ok else "FAIL"
-              tls_txt = f"{days}d ({exp_str})" if days is not None else exp_str
-              print(f"[{status_tag}] {host:28s} {detail:12s} {elapsed:5.2f}s  TLS: {tls_txt}")
-              if not ok:
-                  http_failures.append(row)
-              elif days is None or days < tls_warn_days:
-                  tls_warnings.append(row)
+
+          with ThreadPoolExecutor(max_workers=5) as pool:
+              results = list(pool.map(probe_one, TARGETS))
+
+          first_round_issues = [
+              r for r in results if (not r["ok"]) or (r["tls_days"] is None)
+          ]
+          runner_degraded = False
+
+          if first_round_issues:
+              print("Runda 1 wykryła potencjalne problemy:")
+              for r in first_round_issues:
+                  print(f"  [R1] {r['host']}: {r['detail']} | TLS={r['tls_days']} ({r['tls_exp']})")
+              if not runner_network_ok():
+                  runner_degraded = True
+                  print("[WARN] Sanity-check łączności runnera (1.1.1.1/8.8.8.8) nie powiódł się — pomijam alarm.")
+              else:
+                  if confirm_wait > 0:
+                      print(f"Odczekuję {confirm_wait}s przed rundą 2 potwierdzającą...")
+                      time.sleep(confirm_wait)
+                  recheck_targets = [{"host": r["host"], "url": r["url"]} for r in first_round_issues]
+                  with ThreadPoolExecutor(max_workers=5) as pool:
+                      rechecked = {r["host"]: r for r in pool.map(probe_one, recheck_targets)}
+                  updated = []
+                  for orig in results:
+                      if orig["host"] in rechecked:
+                          r2 = rechecked[orig["host"]]
+                          if r2["ok"] and not orig["ok"]:
+                              r2["transient_recovered"] = True
+                              r2["detail"] = f"{r2['detail']} (chwilowy zanik R1: {orig['detail']})"
+                          updated.append(r2)
+                      else:
+                          updated.append(orig)
+                  results = updated
+
+          http_failures = []
+          tls_warnings = []
+          for row in results:
+              status_tag = "OK" if row["ok"] else "FAIL"
+              tls_txt = f"{row['tls_days']}d ({row['tls_exp']})" if row["tls_days"] is not None else row["tls_exp"]
+              print(f"[{status_tag}] {row['host']:28s} {row['detail']:34s} {row['elapsed_s']:5.2f}s  TLS: {tls_txt}")
+              if not runner_degraded:
+                  if not row["ok"]:
+                      http_failures.append(row)
+                  elif row["tls_days"] is None or row["tls_days"] < tls_warn_days:
+                      tls_warnings.append(row)
 
           report = {
               "checked_utc": dt.datetime.now(dt.timezone.utc).isoformat(timespec="seconds"),
+              "runner_degraded": runner_degraded,
               "total": len(results),
               "http_failures": http_failures,
               "tls_warnings": tls_warnings,
@@ -153,11 +290,21 @@ jobs:
               lines = [
                   "### Zewnętrzny monitoring HTTP/TLS",
                   "",
+              ]
+              if runner_degraded:
+                  lines.append("> ⚠️ Łączność samego runnera GitHub Actions była zdegradowana — alarm pominięty.")
+                  lines.append("")
+              lines.extend([
                   "| Domena | Status | Czas | Certyfikat TLS |",
                   "| :--- | :--- | ---: | :--- |",
-              ]
+              ])
               for r in results:
-                  icon = "✅" if r["ok"] else "🔴"
+                  if not r["ok"]:
+                      icon = "🔴"
+                  elif r["transient_recovered"]:
+                      icon = "🟡"
+                  else:
+                      icon = "✅"
                   tls_col = f"{r['tls_days']} dni ({r['tls_exp']})" if r["tls_days"] is not None else f"⚠️ {r['tls_exp']}"
                   lines.append(f"| `{r['host']}` | {icon} {r['detail']} | {r['elapsed_s']} s | {tls_col} |")
               Path(summary_file).write_text("\n".join(lines) + "\n", encoding="utf-8")
@@ -165,10 +312,12 @@ jobs:
           out_file = os.environ.get("GITHUB_OUTPUT")
           if out_file:
               with open(out_file, "a", encoding="utf-8") as fh:
+                  fh.write(f"runner_degraded={'1' if runner_degraded else '0'}\n")
                   fh.write(f"http_fail_count={len(http_failures)}\n")
                   fh.write(f"tls_warn_count={len(tls_warnings)}\n")
 
       - name: Zarządzaj zgłoszeniami i powiadomieniami
+        if: steps.probe.outputs.runner_degraded != '1'
         run: |
           set -euo pipefail
           teraz=$(TZ=Europe/Warsaw date '+%d.%m.%Y %H:%M')
@@ -183,7 +332,7 @@ jobs:
 
           push() {
             if [ -z "${NTFY_TOPIC:-}" ]; then return 0; fi
-            curl -s --max-time 15 -H "Title: $1" -H "Priority: $3" -H "Tags: $4" \
+            curl -4 -s --max-time 15 -H "Title: $1" -H "Priority: $3" -H "Tags: $4" \
               -d "$2" "https://ntfy.sh/$NTFY_TOPIC" > /dev/null || true
           }
 
@@ -209,9 +358,9 @@ jobs:
           PY
           )
             if [ -z "$nr_up" ]; then
-              body=$(printf '@Asystent-AI Zewnętrzny monitoring HTTP/TLS wykrył niedostępność (%s):\n\n%s\n\nZgłoszenie zamknie się automatycznie, gdy wszystkie domeny wrócą do normy.\n' "$teraz" "$lista")
+              body=$(printf '@Asystent-AI Zewnętrzny monitoring HTTP/TLS potwierdził niedostępność w 2 niezależnych rundach (odstęp %ss, %s):\n\n%s\n\nZgłoszenie zamknie się automatycznie, gdy wszystkie domeny wrócą do normy.\n' "$CONFIRM_WAIT_SECONDS" "$teraz" "$lista")
               gh issue create --repo "$REPO" --label uptime-down --title "🚨 Niedostępność domen: $skrot ($teraz)" --body "$body"
-              push "AWARIA DOMEN ($HTTP_FAILS)" "Niedostępne ($teraz): $skrot" urgent rotating_light
+              push "AWARIA DOMEN ($HTTP_FAILS)" "Potwierdzona awaria ($teraz): $skrot" urgent rotating_light
             fi
           elif [ -n "$nr_up" ]; then
             gh issue comment "$nr_up" --repo "$REPO" --body "✅ Wszystkie monitorowane domeny znów odpowiadają poprawnie ($teraz)."
@@ -242,6 +391,6 @@ jobs:
         if: failure()
         run: |
           if [ -z "${NTFY_TOPIC:-}" ]; then exit 0; fi
-          curl -s --max-time 15 -H "Title: Monitor domen się wywrócił" -H "Priority: high" -H "Tags: warning" \
+          curl -4 -s --max-time 15 -H "Title: Monitor domen się wywrócił" -H "Priority: high" -H "Tags: warning" \
             -d "Zadanie GitHuba (Uptime domen i TLS) zakończyło się błędem: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}" \
             "https://ntfy.sh/$NTFY_TOPIC" > /dev/null || true

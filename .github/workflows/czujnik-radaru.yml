@@ -43,9 +43,22 @@ jobs:
         id: pytanie
         run: |
           zyje=0; signal=nieznany; model=nieznany; kod=000; tresc=""; stoi=nie; malo_miejsca=nie; wiek=-1; dysk=-1
+          doh_ip() {
+            for ep in "https://1.1.1.1/dns-query?name=inoreader.fg.pl&type=A" "https://8.8.8.8/resolve?name=inoreader.fg.pl&type=A"; do
+              ip=$(curl -4 -s --max-time 8 -H "Accept: application/dns-json" "$ep" 2>/dev/null | python3 -c "import json,sys; d=json.load(sys.stdin); print(next((a['data'] for a in d.get('Answer',[]) if a.get('type')==1), ''))" 2>/dev/null || true)
+              if [ -n "$ip" ]; then echo "$ip"; return 0; fi
+            done
+          }
           for proba in 1 2 3; do
-            kod=$(curl -s -o odp.json -w '%{http_code}' --max-time 20 "$ADRES" || true)
+            kod=$(curl -4 -s -o odp.json -w '%{http_code}' --connect-timeout 10 --max-time 20 "$ADRES" || true)
             [ -z "$kod" ] && kod=000
+            if [ "$kod" = "000" ]; then
+              ip=$(doh_ip)
+              if [ -n "$ip" ]; then
+                kod=$(curl -4 -s --resolve "inoreader.fg.pl:443:$ip" -o odp.json -w '%{http_code}' --connect-timeout 10 --max-time 20 "$ADRES" || true)
+                [ -z "$kod" ] && kod=000
+              fi
+            fi
             # 503 znaczy „Signal odłączony", ale sam radar odpowiada: to nie awaria serwera
             if [ "$kod" = "200" ] || [ "$kod" = "503" ]; then
               if grep -q '"wersja"' odp.json; then zyje=1; break; fi
